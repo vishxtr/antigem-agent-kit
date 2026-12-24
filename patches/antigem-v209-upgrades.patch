@@ -1,0 +1,1094 @@
+diff --git a/app/src/main/java/ai/antigem/AntiGemApplication.kt b/app/src/main/java/ai/antigem/AntiGemApplication.kt
+index 9f363ef..1c6615b 100644
+--- a/app/src/main/java/ai/antigem/AntiGemApplication.kt
++++ b/app/src/main/java/ai/antigem/AntiGemApplication.kt
+@@ -69,7 +69,11 @@ class AntiGemApplication : Application(), coil.ImageLoaderFactory, androidx.work
+             // other chats' newest parts kept in memory (their copies on disk stay)
+             ai.antigem.ui.chat.ChatTails.trimMemory()
+             ai.antigem.ui.components.CodeBlockCache.trim(keep)
++            ai.antigem.ui.components.MarkdownBlockCache.trim(keep)
+             ai.antigem.ui.components.MarkdownTextCache.trim(keep)
++            ai.antigem.ui.browser.BrowserSessionManager.instance.hibernateBackgroundTabs(
++                keepCount = if (keep <= 0.25f) 0 else 2
++            )
+             // the theme cards' pictures: drawn again (off the main thread) when a theme picker is opened
+             ai.antigem.theme.trimThemeCardWallpapers()
+             // the pages' shared wallpaper (Notes, Files…): drawn again (off the main thread) when one shows
+diff --git a/app/src/main/java/ai/antigem/data/agent/agy/CloudPreviewServer.kt b/app/src/main/java/ai/antigem/data/agent/agy/CloudPreviewServer.kt
+index 4a6c471..12acffe 100644
+--- a/app/src/main/java/ai/antigem/data/agent/agy/CloudPreviewServer.kt
++++ b/app/src/main/java/ai/antigem/data/agent/agy/CloudPreviewServer.kt
+@@ -34,7 +34,12 @@ object CloudPreviewServer {
+     private const val AUTH_PATH = "/__antigem_auth"
+ 
+     private val servers = ConcurrentHashMap<String, Running>()
+-    private val pool = Executors.newCachedThreadPool { r -> Thread(r, "cloud-preview").apply { isDaemon = true } }
++    private val pool = java.util.concurrent.ThreadPoolExecutor(
++        2, 32, 60L, java.util.concurrent.TimeUnit.SECONDS,
++        java.util.concurrent.LinkedBlockingQueue(64),
++        { r -> Thread(r, "cloud-preview").apply { isDaemon = true } },
++        java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
++    ).apply { allowCoreThreadTimeOut(true) }
+ 
+     /**
+      * The link that opens [path] of [vmPort] in the chat's VM (the server is started on first use, then kept while the
+diff --git a/app/src/main/java/ai/antigem/data/github/GitHubManager.kt b/app/src/main/java/ai/antigem/data/github/GitHubManager.kt
+index a8598ab..bf12e82 100644
+--- a/app/src/main/java/ai/antigem/data/github/GitHubManager.kt
++++ b/app/src/main/java/ai/antigem/data/github/GitHubManager.kt
+@@ -231,10 +231,12 @@ object GitHubManager {
+                     if (pending.isNotEmpty()) onLine?.invoke(pending.toString())
+                     return@withContext LocalCommandResult(124, (output.toString() + "\n[timed out]").trim(), System.currentTimeMillis() - started)
+                 }
+-                Thread.sleep(40)
++                kotlinx.coroutines.delay(40)
+             }
+             if (pending.isNotEmpty()) onLine?.invoke(pending.toString())
+             LocalCommandResult(channel.exitStatus, output.toString().trim(), System.currentTimeMillis() - started)
++        } catch (e: kotlinx.coroutines.CancellationException) {
++            throw e
+         } catch (e: Exception) {
+             LocalCommandResult(255, e.message ?: "SSH error", System.currentTimeMillis() - started)
+         } finally {
+diff --git a/app/src/main/java/ai/antigem/data/jarvis/JarvisMcp.kt b/app/src/main/java/ai/antigem/data/jarvis/JarvisMcp.kt
+index 60c1cc8..b499663 100644
+--- a/app/src/main/java/ai/antigem/data/jarvis/JarvisMcp.kt
++++ b/app/src/main/java/ai/antigem/data/jarvis/JarvisMcp.kt
+@@ -84,6 +84,20 @@ object JarvisMcp {
+         enum?.let { put("enum", JSONArray(it)) }
+     }
+ 
++    private fun optNullableString(args: JSONObject, key: String): String? =
++        if (args.has(key) && !args.isNull(key)) args.optString(key) else null
++
++    private fun optStringList(args: JSONObject, key: String): List<String> {
++        if (!args.has(key) || args.isNull(key)) return emptyList()
++        val arr = args.optJSONArray(key)
++        if (arr != null) {
++            return (0 until arr.length()).mapNotNull { i ->
++                if (arr.isNull(i)) null else arr.optString(i).trim().takeIf { it.isNotEmpty() }
++            }
++        }
++        return args.optString(key).split(",").map { it.trim() }.filter { it.isNotEmpty() }
++    }
++
+     private fun tool(name: String, description: String, required: List<String> = emptyList(), vararg props: Pair<String, JSONObject>) = JSONObject().apply {
+         put("name", name)
+         put("description", description)
+@@ -172,6 +186,95 @@ object JarvisMcp {
+             "id" to prop("string", "The item id from jarvis_teams"),
+             "action" to prop("string", "approve, deny, always, accept, no or answer"),
+             "text" to prop("string", "The answer or a note (optional)")))
++        put(tool("jarvis_teams_list",
++            "Structured JSON list of all Teams members, teams, and team/group chats (for CLI/scripting setup).",
++            emptyList()))
++        put(tool("jarvis_teams_create_member",
++            "Create a Teams AI member (colleague) with role, one-line bio, chat/task models, effort, access level, and personality (soul).",
++            listOf("name", "agent"),
++            "name" to prop("string", "One-word unique member name (e.g. Aria)"),
++            "agent" to prop("string", "Agent engine: agy, claude, opencode, codex, or dsh"),
++            "role" to prop("string", "Role title (e.g. Lead, Developer, Reviewer)"),
++            "about" to prop("string", "One-line summary colleagues see"),
++            "model" to prop("string", "Model id/name for group and team chats (optional)"),
++            "effort" to prop("string", "Reasoning effort for chat model (optional)"),
++            "work_model" to prop("string", "Model id/name for tasks/work (optional; defaults to chat model)"),
++            "work_effort" to prop("string", "Reasoning effort for task model (optional)"),
++            "soul" to prop("string", "Personality / soul instructions (written to SOUL.md)"),
++            "access" to prop("string", "Access level: talk, read, edit, auto, full (default: edit)", listOf("talk", "read", "edit", "auto", "full")),
++            "folder" to prop("string", "Default working folder path (optional)")))
++        put(tool("jarvis_teams_update_member",
++            "Update an existing Teams AI member (by name or id). Only provided fields are changed.",
++            listOf("member"),
++            "member" to prop("string", "Existing member name or id"),
++            "name" to prop("string", "New one-word name (optional)"),
++            "agent" to prop("string", "New agent engine: agy, claude, opencode, codex, or dsh (optional)"),
++            "role" to prop("string", "New role title (optional)"),
++            "about" to prop("string", "New one-line summary colleagues see (optional)"),
++            "model" to prop("string", "New chat model id/name (optional)"),
++            "effort" to prop("string", "New chat effort (optional)"),
++            "work_model" to prop("string", "New task model id/name (optional)"),
++            "work_effort" to prop("string", "New task effort (optional)"),
++            "soul" to prop("string", "New personality / soul instructions (optional)"),
++            "access" to prop("string", "New access level: talk, read, edit, auto, full (optional)", listOf("talk", "read", "edit", "auto", "full")),
++            "folder" to prop("string", "New default folder path (optional)")))
++        put(tool("jarvis_teams_delete_member",
++            "Delete a Teams AI member by name or id (its hidden chats stay in their agents).",
++            listOf("member"),
++            "member" to prop("string", "Member name or id")))
++        put(tool("jarvis_teams_create_team",
++            "Create a Teams team (its team chat is created automatically).",
++            listOf("name"),
++            "name" to prop("string", "Team name (e.g. Omega Squad)"),
++            "purpose" to prop("string", "Team purpose / description (optional)"),
++            "lead" to prop("string", "Lead member name or id (optional)"),
++            "members" to prop("string", "Comma-separated member names or ids (optional)")))
++        put(tool("jarvis_teams_delete_team",
++            "Delete a Teams team by name or id.",
++            listOf("team"),
++            "team" to prop("string", "Team name or id")))
++        put(tool("jarvis_teams_create_group",
++            "Create a Teams group chat of the user and selected members.",
++            listOf("members"),
++            "members" to prop("string", "Comma-separated member names or ids (or JSON array)"),
++            "title" to prop("string", "Group chat title (optional)"),
++            "host" to prop("string", "Host member name or id (optional)")))
++        put(tool("jarvis_teams_routines",
++            "List all scheduled Teams routines as JSON.",
++            emptyList()))
++        put(tool("jarvis_teams_routine_create",
++            "Create a scheduled Teams routine for a member (e.g. \"daily 09:00\", \"every 2 hours\").",
++            listOf("member", "when", "instructions"),
++            "member" to prop("string", "Member name or id"),
++            "when" to prop("string", "Schedule expression (e.g. daily 09:00)"),
++            "instructions" to prop("string", "What the member should do each run"),
++            "title" to prop("string", "Short routine title (optional)"),
++            "post_to" to prop("string", "Chat title or id to post results to (optional)"),
++            "notify" to prop("boolean", "Send notification on run (default false)"),
++            "also_at_night" to prop("boolean", "Allow running during quiet hours (default false)")))
++        put(tool("jarvis_teams_routine_do",
++            "Manage a Teams routine: run, pause, resume, or delete.",
++            listOf("id", "action"),
++            "id" to prop("string", "Routine id"),
++            "action" to prop("string", "run, pause, resume, or delete", listOf("run", "pause", "resume", "delete"))))
++        put(tool("jarvis_teams_held",
++            "List held Teams work waiting from before the app restarted.",
++            emptyList()))
++        put(tool("jarvis_teams_held_do",
++            "Continue or drop held Teams work.",
++            listOf("action"),
++            "action" to prop("string", "continue or drop", listOf("continue", "drop"))))
++        put(tool("jarvis_teams_company",
++            "Read or update Teams autonomy/company settings (routines_on, catch_up_missed, auto_resume_held, morning_on, morning_at, working_at_once, day_turn_cap, paused).",
++            emptyList(),
++            "routines_on" to prop("boolean", "Enable/disable scheduled routines"),
++            "catch_up_missed" to prop("boolean", "Run newest missed routine once after reopen (<= 12h)"),
++            "auto_resume_held" to prop("boolean", "Automatically resume held work after app restart"),
++            "morning_on" to prop("boolean", "Enable morning summary notification"),
++            "morning_at" to prop("string", "Morning summary time HH:mm"),
++            "working_at_once" to prop("integer", "Max concurrent working members (1-4)"),
++            "day_turn_cap" to prop("integer", "Daily autonomous turn cap (0 = unlimited)"),
++            "paused" to prop("boolean", "Pause/unpause all autonomous team work")))
+         // ---- tasks (Jarvis as a manager)
+         put(tool("jarvis_task_start",
+             "Start a big, independent job as a TASK in its own new chat that the phone watches for you (a build, a refactor, a bug fix, a long " +
+@@ -956,6 +1059,85 @@ object JarvisMcp {
+                     .fold({ text(it) }, { error(it.message ?: "failed") })
+                 "jarvis_teams_answer" -> ai.antigem.data.teams.JarvisTeams.answer(args.optString("id"), args.optString("action"), args.optString("text"))
+                     .fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_list" -> text(ai.antigem.data.teams.JarvisTeams.listJson())
++                "jarvis_teams_create_member" -> ai.antigem.data.teams.JarvisTeams.createMember(
++                    name = args.optString("name"),
++                    agent = args.optString("agent"),
++                    role = args.optString("role"),
++                    about = args.optString("about"),
++                    model = args.optString("model"),
++                    effort = args.optString("effort"),
++                    workModel = args.optString("work_model"),
++                    workEffort = args.optString("work_effort"),
++                    soul = args.optString("soul"),
++                    access = args.optString("access"),
++                    folder = args.optString("folder").ifBlank { null }
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_update_member" -> ai.antigem.data.teams.JarvisTeams.updateMember(
++                    memberKey = args.optString("member"),
++                    name = optNullableString(args, "name"),
++                    agent = optNullableString(args, "agent"),
++                    role = optNullableString(args, "role"),
++                    about = optNullableString(args, "about"),
++                    model = optNullableString(args, "model"),
++                    effort = optNullableString(args, "effort"),
++                    workModel = optNullableString(args, "work_model"),
++                    workEffort = optNullableString(args, "work_effort"),
++                    soul = optNullableString(args, "soul"),
++                    access = optNullableString(args, "access"),
++                    folder = optNullableString(args, "folder")
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_delete_member" -> ai.antigem.data.teams.JarvisTeams.deleteMember(args.optString("member"))
++                    .fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_create_team" -> ai.antigem.data.teams.JarvisTeams.createTeam(
++                    name = args.optString("name"),
++                    purpose = args.optString("purpose"),
++                    lead = args.optString("lead").ifBlank { null },
++                    members = optStringList(args, "members")
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_delete_team" -> ai.antigem.data.teams.JarvisTeams.deleteTeam(args.optString("team"))
++                    .fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_create_group" -> ai.antigem.data.teams.JarvisTeams.createGroup(
++                    title = args.optString("title"),
++                    members = optStringList(args, "members"),
++                    host = args.optString("host").ifBlank { null }
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_routines" -> text(ai.antigem.data.teams.JarvisTeams.listRoutinesJson())
++                "jarvis_teams_routine_create" -> ai.antigem.data.teams.JarvisTeams.createRoutine(
++                    memberKey = args.optString("member"),
++                    whenText = args.optString("when"),
++                    instructions = args.optString("instructions"),
++                    title = args.optString("title"),
++                    postTo = args.optString("post_to").ifBlank { null },
++                    notify = args.optBoolean("notify"),
++                    alsoAtNight = args.optBoolean("also_at_night")
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_routine_do" -> ai.antigem.data.teams.JarvisTeams.routineAction(
++                    id = args.optString("id"),
++                    action = args.optString("action")
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_held" -> text(ai.antigem.data.teams.JarvisTeams.heldJson())
++                "jarvis_teams_held_do" -> ai.antigem.data.teams.JarvisTeams.heldAction(
++                    action = args.optString("action")
++                ).fold({ text(it) }, { error(it.message ?: "failed") })
++                "jarvis_teams_company" -> {
++                    val hasAny = listOf("routines_on", "catch_up_missed", "auto_resume_held", "morning_on", "morning_at", "working_at_once", "day_turn_cap", "paused")
++                        .any { args.has(it) && !args.isNull(it) }
++                    if (!hasAny) {
++                        text(ai.antigem.data.teams.JarvisTeams.companyJson())
++                    } else {
++                        ai.antigem.data.teams.JarvisTeams.updateCompany(
++                            routinesOn = if (args.has("routines_on") && !args.isNull("routines_on")) args.optBoolean("routines_on") else null,
++                            catchUpMissed = if (args.has("catch_up_missed") && !args.isNull("catch_up_missed")) args.optBoolean("catch_up_missed") else null,
++                            autoResumeHeld = if (args.has("auto_resume_held") && !args.isNull("auto_resume_held")) args.optBoolean("auto_resume_held") else null,
++                            morningOn = if (args.has("morning_on") && !args.isNull("morning_on")) args.optBoolean("morning_on") else null,
++                            morningAt = optNullableString(args, "morning_at"),
++                            workingAtOnce = if (args.has("working_at_once") && !args.isNull("working_at_once")) args.optInt("working_at_once") else null,
++                            dayTurnCap = if (args.has("day_turn_cap") && !args.isNull("day_turn_cap")) args.optInt("day_turn_cap") else null,
++                            paused = if (args.has("paused") && !args.isNull("paused")) args.optBoolean("paused") else null
++                        ).fold({ text(it) }, { error(it.message ?: "failed") })
++                    }
++                }
+                 "jarvis_help" -> text((if (textChat) JarvisSkill.commandGuide() else JarvisSkill.guide()) + "\n\n## jarvis_mcp tools\n" + JarvisSkill.catalog())
+                 "jarvis_task_start" -> taskStart(args, caller)
+                 "jarvis_task_list" -> taskList(args, caller)
+diff --git a/app/src/main/java/ai/antigem/data/remote/AndroidLocalBridgeServer.kt b/app/src/main/java/ai/antigem/data/remote/AndroidLocalBridgeServer.kt
+index 17dc9fa..6f9a16b 100644
+--- a/app/src/main/java/ai/antigem/data/remote/AndroidLocalBridgeServer.kt
++++ b/app/src/main/java/ai/antigem/data/remote/AndroidLocalBridgeServer.kt
+@@ -66,8 +66,13 @@ class AndroidLocalBridgeServer private constructor() {
+     private var serverSocket: ServerSocket? = null
+     private var isRunning = false
+     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+-    // one thread per open request: Flow calls wait up to ~50 s each, so a fixed pool would make parallel calls queue
+-    private val clientThreadPool = Executors.newCachedThreadPool()
++    // one thread per open request (Flow calls wait up to ~50 s each), bounded to prevent runaway thread spikes
++    private val clientThreadPool = java.util.concurrent.ThreadPoolExecutor(
++        4, 64, 60L, java.util.concurrent.TimeUnit.SECONDS,
++        java.util.concurrent.LinkedBlockingQueue(128),
++        { r -> Thread(r, "local-bridge").apply { isDaemon = true } },
++        java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
++    ).apply { allowCoreThreadTimeOut(true) }
+     /** Times of the wrong-key requests in the last minute (see the key check in handleClient). */
+     private val authFailures = ArrayDeque<Long>()
+     private val AUTH_FAILURES_PER_MINUTE = 20
+diff --git a/app/src/main/java/ai/antigem/data/remote/core/hubws/WebSocketGrpcClient.kt b/app/src/main/java/ai/antigem/data/remote/core/hubws/WebSocketGrpcClient.kt
+index bfe622e..fdcef1e 100644
+--- a/app/src/main/java/ai/antigem/data/remote/core/hubws/WebSocketGrpcClient.kt
++++ b/app/src/main/java/ai/antigem/data/remote/core/hubws/WebSocketGrpcClient.kt
+@@ -13,7 +13,6 @@ import com.squareup.wire.MessageSource
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.GlobalScope
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.TimeoutCancellationException
+@@ -154,9 +153,8 @@ private class WsUnaryCall<S : Any, R : Any>(
+ 
+     override fun executeBlocking(request: S): R = runBlocking { execute(request) }
+ 
+-    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+     override fun enqueue(request: S, callback: GrpcCall.Callback<S, R>) {
+-        GlobalScope.launch(Dispatchers.IO) {
++        GlobalScopeHolder.scope.launch {
+             try {
+                 callback.onSuccess(this@WsUnaryCall, execute(request))
+             } catch (e: IOException) {
+@@ -198,9 +196,8 @@ private class WsStreamingCall<S : Any, R : Any>(
+     override fun isCanceled(): Boolean = canceled
+     override fun isExecuted(): Boolean = executed.get()
+ 
+-    @Deprecated("Provide a scope, preferably not GlobalScope", replaceWith = ReplaceWith("executeIn(GlobalScope)", "kotlinx.coroutines.GlobalScope"))
+-    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+-    override fun execute(): Pair<SendChannel<S>, ReceiveChannel<R>> = executeIn(GlobalScope)
++    @Deprecated("Provide a scope, preferably not the fallback scope")
++    override fun execute(): Pair<SendChannel<S>, ReceiveChannel<R>> = executeIn(GlobalScopeHolder.scope)
+ 
+     override fun executeIn(scope: CoroutineScope): Pair<SendChannel<S>, ReceiveChannel<R>> {
+         check(executed.compareAndSet(false, true)) { "already executed" }
+@@ -290,9 +287,8 @@ private class WsStreamingCall<S : Any, R : Any>(
+         return requests to responses
+     }
+ 
+-    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+     override fun executeBlocking(): Pair<MessageSink<S>, MessageSource<R>> {
+-        val (send, receive) = executeIn(GlobalScope)
++        val (send, receive) = executeIn(GlobalScopeHolder.scope)
+         val sink = object : MessageSink<S> {
+             override fun write(message: S) { runBlocking { send.send(message) } }
+             override fun cancel() { this@WsStreamingCall.cancel() }
+@@ -315,10 +311,11 @@ private class WsStreamingCall<S : Any, R : Any>(
+     }
+ }
+ 
+-/** Cancels off the closing thread (invokeOnClose may run while the channel's lock is held). */
++/** Supervised background scope for non-scoped Wire fallbacks and off-thread cleanup (avoids GlobalScope). */
+ private object GlobalScopeHolder {
+-    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
++    val scope: CoroutineScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
++
+     fun launchCleanup(block: () -> Unit) {
+-        GlobalScope.launch(Dispatchers.IO + NonCancellable) { block() }
++        scope.launch(NonCancellable) { block() }
+     }
+ }
+diff --git a/app/src/main/java/ai/antigem/data/teams/JarvisTeams.kt b/app/src/main/java/ai/antigem/data/teams/JarvisTeams.kt
+index 2497477..bfe720e 100644
+--- a/app/src/main/java/ai/antigem/data/teams/JarvisTeams.kt
++++ b/app/src/main/java/ai/antigem/data/teams/JarvisTeams.kt
+@@ -3,7 +3,10 @@ package ai.antigem.data.teams
+ import ai.antigem.data.teams.chats.ChatEngine
+ import ai.antigem.data.teams.safety.TeamNeeds
+ import ai.antigem.data.teams.tasks.TaskEngine
++import ai.antigem.domain.model.AgentKind
+ import kotlinx.coroutines.launch
++import org.json.JSONArray
++import org.json.JSONObject
+ 
+ /**
+  * What Jarvis can do with Teams (docs/teams/11-phases.md, Phase 7): see who is who and what waits on the user, hand the
+@@ -65,4 +68,349 @@ object JarvisTeams {
+         TeamNeeds.answer(item, action.trim().lowercase(), text?.takeIf { it.isNotBlank() })
+         "Done."
+     }
++
++    private fun parseAgent(raw: String): AgentKind {
++        val key = raw.trim().uppercase()
++        val alias = when (key) {
++            "ANTIGRAVITY" -> "AGY"
++            "CLAUDE CODE", "CLAUDE-CODE" -> "CLAUDE"
++            else -> key
++        }
++        val kind = runCatching { AgentKind.valueOf(alias) }.getOrNull()
++            ?: error("Unknown agent \"$raw\". Use one of: agy, claude, opencode, codex, dsh.")
++        require(kind != AgentKind.LOCAL) { "On-device chats (local) can't be team members." }
++        return kind
++    }
++
++    private fun parseAccess(raw: String): String {
++        val key = raw.trim().lowercase().ifBlank { Access.EDIT }
++        require(key in Access.ORDER) { "Unknown access \"$raw\". Use one of: ${Access.ORDER.joinToString(", ")}." }
++        return key
++    }
++
++    private fun resolveTeam(key: String): Team? {
++        val k = key.trim().removePrefix("@")
++        return c.teams.value.firstOrNull {
++            it.id == k || it.name.equals(k, true) || it.name.replace(" ", "").equals(k.replace(" ", ""), true)
++        }
++    }
++
++    private fun resolveMember(key: String): Member? {
++        val k = key.trim().removePrefix("@")
++        return c.member(k) ?: c.members.value.firstOrNull { it.id == k || it.name.equals(k, true) }
++    }
++
++    private fun resolveMemberIds(rawList: List<String>): List<String> {
++        val ids = mutableListOf<String>()
++        for (raw in rawList) {
++            val k = raw.trim()
++            if (k.isEmpty()) continue
++            val m = resolveMember(k) ?: error("No member called \"$k\". Members: ${c.members.value.joinToString { it.name }}.")
++            if (m.id !in ids) ids.add(m.id)
++        }
++        return ids
++    }
++
++    fun listJson(): String {
++        if (!c.attached) return JSONObject().put("attached", false).put("error", "Teams is not ready yet (open the app first).").toString(2)
++        val obj = JSONObject().apply {
++            put("attached", true)
++            put("members", JSONArray().apply {
++                c.members.value.forEach { m ->
++                    put(JSONObject().apply {
++                        put("id", m.id)
++                        put("name", m.name)
++                        put("role", m.role)
++                        put("about", m.about)
++                        put("agent", m.agent.lowercase())
++                        put("model", m.talk.model)
++                        put("effort", m.talk.effort)
++                        put("work_model", m.work?.model ?: "")
++                        put("work_effort", m.work?.effort ?: "")
++                        put("access", m.access)
++                        put("folder", m.folder ?: "")
++                        put("teams", JSONArray(m.teams))
++                        put("soul", c.readFile(m.id, "SOUL.md").trim())
++                        put("state", c.stateLine(m.id))
++                    })
++                }
++            })
++            put("teams", JSONArray().apply {
++                c.teams.value.forEach { t ->
++                    put(JSONObject().apply {
++                        put("id", t.id)
++                        put("name", t.name)
++                        put("purpose", t.purpose)
++                        put("lead", t.lead ?: "")
++                        put("lead_name", t.lead?.let { c.member(it)?.name } ?: "")
++                        put("members", JSONArray(t.members))
++                        put("member_names", JSONArray(t.members.mapNotNull { c.member(it)?.name }))
++                    })
++                }
++            })
++            put("chats", JSONArray().apply {
++                c.chats().filter { it.kind == ChatKind.TEAM || it.kind == ChatKind.GROUP }.forEach { ch ->
++                    put(JSONObject().apply {
++                        put("id", ch.id)
++                        put("kind", ch.kind)
++                        put("title", ch.title)
++                        put("team_id", ch.teamId ?: "")
++                        put("host_id", ch.hostId ?: "")
++                        put("members", JSONArray(ch.memberIds))
++                    })
++                }
++            })
++        }
++        return obj.toString(2)
++    }
++
++    fun createMember(
++        name: String,
++        agent: String,
++        role: String = "",
++        about: String = "",
++        model: String = "",
++        effort: String = "",
++        workModel: String = "",
++        workEffort: String = "",
++        soul: String = "",
++        access: String = Access.EDIT,
++        folder: String? = null
++    ): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val kind = parseAgent(agent)
++        val acc = parseAccess(access)
++        val m = c.createMember(TeamCore.NewMember(
++            name = name,
++            agent = kind,
++            role = role,
++            about = about,
++            model = model,
++            effort = effort,
++            soul = soul,
++            access = acc,
++            folder = folder?.takeIf { it.isNotBlank() },
++            workModel = workModel,
++            workEffort = workEffort
++        )).getOrThrow()
++        JSONObject().put("id", m.id).put("name", m.name).put("agent", m.agent.lowercase())
++            .put("role", m.role).put("about", m.about)
++            .put("model", m.talk.model).put("work_model", m.work?.model ?: "")
++            .put("access", m.access).toString(2)
++    }
++
++    fun updateMember(
++        memberKey: String,
++        name: String? = null,
++        agent: String? = null,
++        role: String? = null,
++        about: String? = null,
++        model: String? = null,
++        effort: String? = null,
++        workModel: String? = null,
++        workEffort: String? = null,
++        soul: String? = null,
++        access: String? = null,
++        folder: String? = null
++    ): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val old = resolveMember(memberKey) ?: error("No member called \"$memberKey\".")
++        val nextName = name?.trim()?.takeIf { it.isNotEmpty() }?.let { c.cleanName(it) } ?: old.name
++        require(nextName.isNotEmpty()) { "Invalid member name." }
++        val nextAgent = if (!agent.isNullOrBlank()) parseAgent(agent).name else old.agent
++        val nextAccess = if (!access.isNullOrBlank()) parseAccess(access) else old.access
++        val nextTalk = ModelChoice(
++            model = model?.trim() ?: old.talk.model,
++            effort = effort?.trim() ?: old.talk.effort
++        )
++        val nextWorkModel = workModel?.trim() ?: (old.work?.model ?: "")
++        val nextWorkEffort = workEffort?.trim() ?: (old.work?.effort ?: "")
++        val nextWork = if (nextWorkModel.isBlank() && nextWorkEffort.isBlank()) null else ModelChoice(nextWorkModel, nextWorkEffort)
++        val updated = old.copy(
++            name = nextName,
++            agent = nextAgent,
++            role = role?.trim() ?: old.role,
++            about = about?.trim() ?: old.about,
++            talk = nextTalk,
++            work = nextWork,
++            access = nextAccess,
++            accessCeiling = if (Access.rank(nextAccess) > Access.rank(old.accessCeiling)) nextAccess else old.accessCeiling,
++            folder = if (folder == null) old.folder else folder.takeIf { it.isNotBlank() }
++        )
++        c.updateMember(updated).getOrThrow()
++        if (soul != null) {
++            c.writeFile(old.id, "SOUL.md", if (soul.isBlank()) "" else soul.trim() + "\n")
++        }
++        JSONObject().put("id", updated.id).put("name", updated.name).put("agent", updated.agent.lowercase())
++            .put("role", updated.role).put("about", updated.about)
++            .put("model", updated.talk.model).put("work_model", updated.work?.model ?: "")
++            .put("access", updated.access).toString(2)
++    }
++
++    suspend fun deleteMember(memberKey: String): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val m = resolveMember(memberKey) ?: error("No member called \"$memberKey\".")
++        c.deleteMember(m.id)
++        "Deleted ${m.name} (${m.id})."
++    }
++
++    fun createTeam(name: String, purpose: String = "", lead: String? = null, members: List<String> = emptyList()): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val leadId = lead?.takeIf { it.isNotBlank() }?.let { k ->
++            resolveMember(k)?.id ?: error("No lead member called \"$k\".")
++        }
++        val memberIds = resolveMemberIds(members)
++        val t = c.createTeam(name, purpose, leadId, memberIds).getOrThrow()
++        JSONObject().put("id", t.id).put("name", t.name).put("purpose", t.purpose)
++            .put("lead", t.lead ?: "").put("members", JSONArray(t.members)).toString(2)
++    }
++
++    fun deleteTeam(teamKey: String): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val t = resolveTeam(teamKey) ?: error("No team called \"$teamKey\".")
++        c.deleteTeam(t.id)
++        "Deleted team ${t.name} (${t.id})."
++    }
++
++    fun createGroup(title: String = "", members: List<String>, host: String? = null): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val memberIds = resolveMemberIds(members)
++        require(memberIds.isNotEmpty()) { "Provide at least one member." }
++        val hostId = host?.takeIf { it.isNotBlank() }?.let { k ->
++            resolveMember(k)?.id ?: error("No host member called \"$k\".")
++        }
++        val ch = c.createGroup(title, memberIds, hostId).getOrThrow()
++        JSONObject().put("id", ch.id).put("title", ch.title).put("host_id", ch.hostId ?: "")
++            .put("members", JSONArray(ch.memberIds)).toString(2)
++    }
++
++    fun listRoutinesJson(): String {
++        if (!c.attached) return JSONObject().put("attached", false).put("error", "Teams is not ready yet (open the app first).").toString(2)
++        val arr = JSONArray().apply {
++            ai.antigem.data.teams.timers.Routines.list().forEach { r ->
++                put(JSONObject().apply {
++                    put("id", r.id)
++                    put("title", r.title)
++                    put("member", c.member(r.memberId)?.name ?: r.memberId)
++                    put("member_id", r.memberId)
++                    put("schedule", r.schedule)
++                    put("instructions", r.instructions)
++                    put("paused", r.paused)
++                    put("notify", r.notify)
++                    put("also_at_night", r.alsoAtNight)
++                    put("next_run_at", r.nextRunAt)
++                    put("last_run_at", r.lastRunAt)
++                    put("post_to", r.postTo ?: "")
++                    put("chat", r.postTo?.let { c.chat(it)?.title } ?: "")
++                })
++            }
++        }
++        return JSONObject().put("attached", true).put("routines", arr).toString(2)
++    }
++
++    fun createRoutine(
++        memberKey: String,
++        whenText: String,
++        instructions: String,
++        title: String = "",
++        postTo: String? = null,
++        notify: Boolean = false,
++        alsoAtNight: Boolean = false
++    ): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val m = resolveMember(memberKey) ?: error("No member called \"$memberKey\".")
++        val spec = ai.antigem.data.teams.timers.RoutineSchedule.fromWords(whenText)
++            ?: error("Could not parse schedule \"$whenText\" (try e.g. \"daily 09:00\" or \"every 2 hours\").")
++        val chatId = postTo?.takeIf { it.isNotBlank() }?.let { key ->
++            c.chats().firstOrNull { it.id == key || it.title.equals(key, true) }?.id
++                ?: error("No chat called \"$key\".")
++        }
++        val r = ai.antigem.data.teams.timers.Routines.create(
++            ai.antigem.data.teams.timers.Routines.Draft(
++                memberId = m.id,
++                title = title,
++                schedule = spec,
++                instructions = instructions,
++                postTo = chatId,
++                notify = notify,
++                alsoAtNight = alsoAtNight
++            )
++        ).getOrThrow()
++        JSONObject().put("id", r.id).put("title", r.title).put("member", m.name)
++            .put("schedule", r.schedule).put("next_run_at", r.nextRunAt).toString(2)
++    }
++
++    fun routineAction(id: String, action: String): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        val rt = ai.antigem.data.teams.timers.Routines
++        when (action.trim().lowercase()) {
++            "run" -> rt.runNow(id).getOrThrow()
++            "pause" -> rt.setPaused(id, true)
++            "resume" -> rt.setPaused(id, false)
++            "delete" -> rt.delete(id)
++            else -> error("Unknown action \"$action\". Use: run, pause, resume, delete.")
++        }
++        "OK ($action $id)."
++    }
++
++    fun heldJson(): String {
++        if (!c.attached) return JSONObject().put("attached", false).put("error", "Teams is not ready yet (open the app first).").toString(2)
++        val h = ai.antigem.data.teams.mail.Scheduler.held.value
++        return JSONObject()
++            .put("attached", true)
++            .put("count", h.count)
++            .put("places", JSONArray(h.places))
++            .put("started_at", ai.antigem.data.teams.mail.Scheduler.startedAt)
++            .toString(2)
++    }
++
++    fun heldAction(action: String): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        when (action.trim().lowercase()) {
++            "continue" -> ai.antigem.data.teams.mail.Scheduler.continueHeld()
++            "drop" -> ai.antigem.data.teams.mail.Scheduler.dropHeld()
++            else -> error("Unknown action \"$action\". Use: continue, drop.")
++        }
++        "OK ($action)."
++    }
++
++    fun companyJson(): String {
++        if (!c.attached) return JSONObject().put("attached", false).put("error", "Teams is not ready yet (open the app first).").toString(2)
++        val co = c.files.readCompany()
++        return JSONObject()
++            .put("attached", true)
++            .put("routines_on", co.routinesOn)
++            .put("catch_up_missed", co.catchUpMissed)
++            .put("auto_resume_held", co.autoResumeHeld)
++            .put("morning_on", co.morning.on)
++            .put("morning_at", co.morning.at)
++            .put("working_at_once", co.workingAtOnce)
++            .put("day_turn_cap", co.dayTurnCap)
++            .put("paused", co.paused)
++            .toString(2)
++    }
++
++    fun updateCompany(
++        routinesOn: Boolean? = null,
++        catchUpMissed: Boolean? = null,
++        autoResumeHeld: Boolean? = null,
++        morningOn: Boolean? = null,
++        morningAt: String? = null,
++        workingAtOnce: Int? = null,
++        dayTurnCap: Int? = null,
++        paused: Boolean? = null
++    ): Result<String> = runCatching {
++        check(c.attached) { "Teams is not ready yet (open the app first)." }
++        var co = c.files.readCompany()
++        if (routinesOn != null) co = co.copy(routinesOn = routinesOn)
++        if (catchUpMissed != null) co = co.copy(catchUpMissed = catchUpMissed)
++        if (autoResumeHeld != null) co = co.copy(autoResumeHeld = autoResumeHeld)
++        if (morningOn != null) co = co.copy(morning = co.morning.copy(on = morningOn))
++        if (morningAt != null && morningAt.isNotBlank()) co = co.copy(morning = co.morning.copy(at = morningAt.trim()))
++        if (workingAtOnce != null) co = co.copy(workingAtOnce = workingAtOnce.coerceIn(1, 4))
++        if (dayTurnCap != null) co = co.copy(dayTurnCap = dayTurnCap.coerceAtLeast(0))
++        if (paused != null) co = co.copy(paused = paused)
++        c.saveCompany(co)
++        companyJson()
++    }
+ }
+diff --git a/app/src/main/java/ai/antigem/data/teams/TeamModels.kt b/app/src/main/java/ai/antigem/data/teams/TeamModels.kt
+index ff25db1..f3b9e50 100644
+--- a/app/src/main/java/ai/antigem/data/teams/TeamModels.kt
++++ b/app/src/main/java/ai/antigem/data/teams/TeamModels.kt
+@@ -122,6 +122,8 @@ data class CompanySettings(
+     val routinesOn: Boolean = true,
+     /** A run missed while AntiGem was closed: false = skip it; true = run the newest once when AntiGem is running again (≤ 12 h late). */
+     val catchUpMissed: Boolean = false,
++    /** Opt-in: automatically continue held work left from before AntiGem closed instead of waiting for manual Continue/Drop. */
++    val autoResumeHeld: Boolean = false,
+     /** One notification at a time of day with what happened since the last one (off unless the user turns it on). */
+     val morning: MorningSummary = MorningSummary(),
+     val createdAt: Long = System.currentTimeMillis(),
+diff --git a/app/src/main/java/ai/antigem/data/teams/mail/Scheduler.kt b/app/src/main/java/ai/antigem/data/teams/mail/Scheduler.kt
+index 0849b21..1ac0aee 100644
+--- a/app/src/main/java/ai/antigem/data/teams/mail/Scheduler.kt
++++ b/app/src/main/java/ai/antigem/data/teams/mail/Scheduler.kt
+@@ -126,6 +126,9 @@ object Scheduler {
+     @Synchronized
+     private fun tick() {
+         val all = c.db.pendingLetters()
++        if (!released && c.company.value.autoResumeHeld && all.any { isHeld(it) }) {
++            continueHeld()
++        }
+         publishHeld(all)
+         val pending = all.filter { !isHeld(it) }
+         if (pending.isEmpty()) return
+diff --git a/app/src/main/java/ai/antigem/ui/browser/BrowserSessionManager.kt b/app/src/main/java/ai/antigem/ui/browser/BrowserSessionManager.kt
+index 56897f5..4a995e5 100644
+--- a/app/src/main/java/ai/antigem/ui/browser/BrowserSessionManager.kt
++++ b/app/src/main/java/ai/antigem/ui/browser/BrowserSessionManager.kt
+@@ -809,6 +809,45 @@ class BrowserSessionManager private constructor() {
+         return true
+     }
+ 
++    /**
++     * Frees WebView memory for idle background tabs when Android signals memory pressure.
++     * Tabs stay in the tab switcher with their url/title/preview preserved and reload
++     * automatically when opened again via [ensureWebViewAttached] -> [createWebView].
++     */
++    fun hibernateBackgroundTabs(keepCount: Int = 2): Int {
++        val candidates = tabs.filter { tab ->
++            tab.id != activeTabId &&
++                tab.webView != null &&
++                !tab.isOnScreen &&
++                !tab.aiLocked &&
++                !tab.aiBusy &&
++                !tab.agentLocked &&
++                !tab.agentInputLock &&
++                !tab.isLoading &&
++                !tab.isDevToolsEnabled &&
++                tab.pendingDialog == null
++        }
++        if (candidates.size <= keepCount) return 0
++        val toHibernate = candidates.take(candidates.size - keepCount)
++        mainHandler.post {
++            toHibernate.forEach { tab ->
++                val wv = tab.webView ?: return@forEach
++                try {
++                    tab.scrollY = wv.scrollY
++                    cancelUserFileChooserFor(wv)
++                    wv.stopLoading()
++                    wv.onPause()
++                    (wv.parent as? ViewGroup)?.removeView(wv)
++                    wv.destroy()
++                    tab.webView = null
++                } catch (e: Exception) {
++                    Log.w(TAG, "Error hibernating WebView for tab ${tab.id}", e)
++                }
++            }
++        }
++        return toHibernate.size
++    }
++
+     /**
+      * Wipes everything a site could use to recognise this browser again: cookies, local/session
+      * storage, IndexedDB, service workers, HTTP cache, saved HTTP auth, site permissions, tabs and
+diff --git a/app/src/main/java/ai/antigem/ui/components/CommandPaletteSheet.kt b/app/src/main/java/ai/antigem/ui/components/CommandPaletteSheet.kt
+new file mode 100644
+index 0000000..38f71b6
+--- /dev/null
++++ b/app/src/main/java/ai/antigem/ui/components/CommandPaletteSheet.kt
+@@ -0,0 +1,199 @@
++package ai.antigem.ui.components
++
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.imePadding
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.outlined.Close
++import androidx.compose.material.icons.outlined.Search
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.ModalBottomSheet
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.focus.FocusRequester
++import androidx.compose.ui.focus.focusRequester
++import androidx.compose.ui.graphics.vector.ImageVector
++import androidx.compose.ui.hapticfeedback.HapticFeedbackType
++import androidx.compose.ui.platform.LocalHapticFeedback
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++
++/** One action shown in [CommandPaletteSheet]. */
++data class CommandPaletteAction(
++    val id: String,
++    val label: String,
++    val category: String,
++    val hint: String = "",
++    val icon: ImageVector,
++    val onRun: () -> Unit
++)
++
++/**
++ * Thumb-first mobile Global Command Palette (bottom sheet, autofocused fuzzy search,
++ * >=48dp touch targets, haptic confirmation, IME-safe, TalkBack-compatible).
++ */
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun CommandPaletteSheet(
++    actions: List<CommandPaletteAction>,
++    onDismiss: () -> Unit,
++    placeholder: String = "Jump to tool, team, file, or setting..."
++) {
++    val sheetState = rememberSheetStateFullUnderTalkBack()
++    val focusRequester = remember { FocusRequester() }
++    val haptics = LocalHapticFeedback.current
++    var query by remember { mutableStateOf("") }
++
++    val filtered = remember(actions, query) {
++        val q = query.trim().lowercase()
++        if (q.isEmpty()) actions
++        else actions.mapNotNull { action ->
++            val score = commandMatchScore(q, action)
++            if (score > 0) action to score else null
++        }.sortedByDescending { it.second }.map { it.first }
++    }
++
++    LaunchedEffect(Unit) {
++        runCatching { focusRequester.requestFocus() }
++    }
++
++    ModalBottomSheet(
++        onDismissRequest = onDismiss,
++        sheetState = sheetState,
++        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
++    ) {
++        Column(
++            modifier = Modifier
++                .fillMaxWidth()
++                .imePadding()
++                .padding(horizontal = 16.dp)
++                .padding(bottom = 16.dp)
++        ) {
++            OutlinedTextField(
++                value = query,
++                onValueChange = { query = it },
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .focusRequester(focusRequester),
++                singleLine = true,
++                placeholder = { Text(placeholder) },
++                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
++                trailingIcon = {
++                    if (query.isNotEmpty()) {
++                        IconButton(onClick = { query = "" }) {
++                            Icon(Icons.Outlined.Close, contentDescription = "Clear search")
++                        }
++                    }
++                },
++                shape = RoundedCornerShape(14.dp)
++            )
++            Spacer(Modifier.height(10.dp))
++            if (filtered.isEmpty()) {
++                Text(
++                    text = "No matching commands for \"$query\"",
++                    style = MaterialTheme.typography.bodyMedium,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                    modifier = Modifier.padding(vertical = 24.dp, horizontal = 4.dp)
++                )
++            } else {
++                LazyColumn(
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .heightIn(max = 380.dp)
++                ) {
++                    items(filtered, key = { it.id }) { action ->
++                        Row(
++                            modifier = Modifier
++                                .fillMaxWidth()
++                                .heightIn(min = 52.dp)
++                                .clickable {
++                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
++                                    onDismiss()
++                                    action.onRun()
++                                }
++                                .padding(horizontal = 8.dp, vertical = 8.dp),
++                            verticalAlignment = Alignment.CenterVertically
++                        ) {
++                            Icon(
++                                imageVector = action.icon,
++                                contentDescription = null,
++                                tint = MaterialTheme.colorScheme.primary,
++                                modifier = Modifier.size(22.dp)
++                            )
++                            Spacer(Modifier.width(14.dp))
++                            Column(modifier = Modifier.weight(1f)) {
++                                Text(
++                                    text = action.label,
++                                    style = MaterialTheme.typography.bodyLarge,
++                                    fontWeight = FontWeight.Medium,
++                                    maxLines = 1,
++                                    overflow = TextOverflow.Ellipsis
++                                )
++                                if (action.hint.isNotBlank()) {
++                                    Text(
++                                        text = action.hint,
++                                        style = MaterialTheme.typography.bodySmall,
++                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
++                                        maxLines = 1,
++                                        overflow = TextOverflow.Ellipsis
++                                    )
++                                }
++                            }
++                            Spacer(Modifier.width(8.dp))
++                            Text(
++                                text = action.category,
++                                style = MaterialTheme.typography.labelSmall,
++                                color = MaterialTheme.colorScheme.onSurfaceVariant
++                            )
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++private fun commandMatchScore(query: String, action: CommandPaletteAction): Int {
++    val label = action.label.lowercase()
++    val category = action.category.lowercase()
++    val hint = action.hint.lowercase()
++    return when {
++        label.startsWith(query) -> 100
++        label.contains(query) -> 70
++        category.startsWith(query) -> 55
++        category.contains(query) || hint.contains(query) -> 40
++        isFuzzySubsequence(query, label) -> 20
++        else -> 0
++    }
++}
++
++private fun isFuzzySubsequence(needle: String, haystack: String): Boolean {
++    var i = 0
++    for (ch in haystack) {
++        if (i < needle.length && ch == needle[i]) i++
++    }
++    return i == needle.length
++}
+diff --git a/app/src/main/java/ai/antigem/ui/components/MarkdownContent.kt b/app/src/main/java/ai/antigem/ui/components/MarkdownContent.kt
+index 90f2180..f3a5b24 100644
+--- a/app/src/main/java/ai/antigem/ui/components/MarkdownContent.kt
++++ b/app/src/main/java/ai/antigem/ui/components/MarkdownContent.kt
+@@ -689,7 +689,7 @@ fun MarkdownContent(
+     val t0 = System.nanoTime()
+     val blocks = remember(content, toolCalls) {
+         val bStart = System.nanoTime()
+-        val parsed = parseMarkdownBlocks(content, toolCalls)
++        val parsed = if (toolCalls.isEmpty()) MarkdownBlockCache.getOrParse(content) else parseMarkdownBlocks(content, toolCalls)
+         val bDt = (System.nanoTime() - bStart) / 1_000_000.0
+         Log.d("PERF_TRACE", "  🔨 [Markdown Parse] len=${content.length}, blocks=${parsed.size}, took=${"%.2f".format(bDt)}ms")
+         parsed
+@@ -2534,6 +2534,27 @@ private val INLINE_MARKDOWN_PATTERN: Pattern = Pattern.compile(
+     Pattern.DOTALL or Pattern.CASE_INSENSITIVE
+ )
+ 
++object MarkdownBlockCache {
++    private const val MAX_BYTES = 2 * 1024 * 1024
++
++    private val cache = object : android.util.LruCache<String, List<MarkdownBlock>>(MAX_BYTES) {
++        override fun sizeOf(key: String, value: List<MarkdownBlock>): Int =
++            (key.length.toLong() * 2 + value.size.toLong() * 64 + 64)
++                .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
++    }
++
++    fun getOrParse(rawText: String): List<MarkdownBlock> {
++        cache.get(rawText)?.let { return it }
++        val parsed = parseMarkdownBlocks(rawText, emptyList())
++        if (rawText.length <= 200_000) cache.put(rawText, parsed)
++        return parsed
++    }
++
++    fun trim(fraction: Float) {
++        cache.trimToSize((MAX_BYTES * fraction).toInt())
++    }
++}
++
+ object MarkdownTextCache {
+     /** Room for formatted text, in estimated bytes: thousands of normal paragraphs, few giant ones. */
+     private const val MAX_BYTES = 8 * 1024 * 1024
+diff --git a/app/src/main/java/ai/antigem/ui/files/ExplorerDialogs.kt b/app/src/main/java/ai/antigem/ui/files/ExplorerDialogs.kt
+index 89b5177..8387977 100644
+--- a/app/src/main/java/ai/antigem/ui/files/ExplorerDialogs.kt
++++ b/app/src/main/java/ai/antigem/ui/files/ExplorerDialogs.kt
+@@ -712,7 +712,7 @@ internal fun ArchiveSheet(entry: ExplorerEntry, onExtractHere: () -> Unit, onExt
+             }
+             Spacer(Modifier.height(8.dp))
+             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
+-                items(entries.orEmpty()) { a ->
++                items(entries.orEmpty(), key = { it.name }) { a ->
+                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                         val depth = a.name.trimEnd('/').count { it == '/' }
+                         Spacer(Modifier.width((depth * 12).coerceAtMost(72).dp))
+diff --git a/app/src/main/java/ai/antigem/ui/ide/GitSourceControlView.kt b/app/src/main/java/ai/antigem/ui/ide/GitSourceControlView.kt
+index 2e21c9f..6f9af0f 100644
+--- a/app/src/main/java/ai/antigem/ui/ide/GitSourceControlView.kt
++++ b/app/src/main/java/ai/antigem/ui/ide/GitSourceControlView.kt
+@@ -559,7 +559,7 @@ fun GitSourceControlView(
+                     }
+ 
+                     if (stagedExpanded) {
+-                        items(staged) { file ->
++                        items(staged, key = { "s:" + it.path }) { file ->
+                             GitFileRow(
+                                 file = file,
+                                 onClick = { onOpenFileDiff(file.path, true) },
+@@ -613,7 +613,7 @@ fun GitSourceControlView(
+                     }
+ 
+                     if (changesExpanded) {
+-                        items(unstaged) { file ->
++                        items(unstaged, key = { "u:" + it.path }) { file ->
+                             GitFileRow(
+                                 file = file,
+                                 onClick = { onOpenFileDiff(file.path, false) },
+@@ -670,7 +670,7 @@ fun GitSourceControlView(
+                     }
+ 
+                     if (untrackedExpanded) {
+-                        items(untracked) { file ->
++                        items(untracked, key = { "n:" + it.path }) { file ->
+                             GitFileRow(
+                                 file = file,
+                                 onClick = { onOpenFileDiff(file.path, false) },
+@@ -729,7 +729,7 @@ fun GitSourceControlView(
+                 }
+ 
+                 if (historyExpanded) {
+-                    items(commitLogs) { commit ->
++                    items(commitLogs, key = { "c:" + it.hash }) { commit ->
+                         val isExpanded = expandedCommitHash == commit.hash
+                         val details = commitDetailsCache[commit.hash]
+                         val isLoadingDetails = loadingCommitHash == commit.hash
+diff --git a/app/src/main/java/ai/antigem/ui/ide/IdeScreen.kt b/app/src/main/java/ai/antigem/ui/ide/IdeScreen.kt
+index 8121423..89c0b9e 100644
+--- a/app/src/main/java/ai/antigem/ui/ide/IdeScreen.kt
++++ b/app/src/main/java/ai/antigem/ui/ide/IdeScreen.kt
+@@ -1077,7 +1077,7 @@ fun IdeScreen(
+                             .height(if (talkBackOn) 48.dp else 38.dp) // 48dp tabs while TalkBack is on
+                             .background(ai.antigem.theme.AppColors.editorPanel)
+                     ) {
+-                        items(openTabs) { tab ->
++                        items(openTabs, key = { it.path }) { tab ->
+                             val isSelected = tab.path == activeTabPath
+                             Row(
+                                 modifier = Modifier

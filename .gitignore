@@ -1,0 +1,12 @@
+target/
+*.db
+*.db-shm
+*.db-wal
+*.apk
+*.log
+*.prev
+*token*
+*secret*
+*device-access*
+.DS_Store
+__pycache__/

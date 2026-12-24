@@ -1,0 +1,5 @@
+6f8a95d feat(ui,net): add CommandPaletteSheet and replace GlobalScope with supervised scope in WebSocketGrpcClient
+1e29fef perf(markdown,browser,github): add MarkdownBlockCache, idle WebView hibernation on trim, and non-blocking SSH delay
+d046824 perf(core,ui): key LazyColumn/LazyRow lists and bound server thread pools
+3706c71 feat(teams): full autonomy CLI/MCP (routines, held work, company settings, autoResumeHeld)
+0610910 feat(teams): expose CLI/MCP CRUD tools in JarvisTeams and JarvisMcp

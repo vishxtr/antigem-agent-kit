@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""CLI for AntiGem Teams management via the local Jarvis MCP bridge (/jarvis)."""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEVICE_ACCESS = Path.home() / ".config/antigem/device-access"
+
+
+def load_bridge_config():
+    port = os.environ.get("ANTIGEM_BRIDGE_PORT", "8767")
+    token = os.environ.get("ANTIGEM_DEVICE_ID", "")
+    if DEVICE_ACCESS.is_file():
+        for raw in DEVICE_ACCESS.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("PORT=") and not os.environ.get("ANTIGEM_BRIDGE_PORT"):
+                port = line.split("=", 1)[1].strip().strip('"').strip("'") or port
+            elif line.startswith("TOKEN=") and not token:
+                token = line.split("=", 1)[1].strip().strip('"').strip("'")
+    url = os.environ.get("ANTIGEM_BRIDGE_URL", f"http://127.0.0.1:{port}/jarvis")
+    return url, token
+
+
+def mcp_request(url, token, method, params=None):
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params or {},
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if token:
+        headers["X-Device-Id"] = token
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code}: {body or exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Cannot reach AntiGem bridge at {url}: {exc.reason}") from exc
+
+    # Handle SSE-wrapped JSON-RPC responses if returned
+    if raw.startswith("event:") or raw.startswith("data:"):
+        data_lines = [ln[5:].strip() for ln in raw.splitlines() if ln.startswith("data:")]
+        if not data_lines:
+            raise RuntimeError(f"Unexpected SSE response: {raw[:200]}")
+        raw = data_lines[-1]
+
+    data = json.loads(raw)
+    if "error" in data and data["error"]:
+        raise RuntimeError(f"RPC error: {data['error']}")
+    return data.get("result", {})
+
+
+def call_tool(url, token, name, arguments=None):
+    res = mcp_request(url, token, "tools/call", {"name": name, "arguments": arguments or {}})
+    content = res.get("content", [])
+    text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    if res.get("isError"):
+        raise RuntimeError(text or f"Tool {name} failed")
+    return text
+
+
+def list_tools(url, token):
+    res = mcp_request(url, token, "tools/list")
+    return [t.get("name", "") for t in res.get("tools", []) if isinstance(t, dict)]
+
+
+def read_soul(soul, soul_file):
+    if soul_file:
+        return Path(soul_file).read_text(encoding="utf-8")
+    return soul
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="antigem-teams",
+        description="Manage AntiGem Teams (AI members, teams, group chats) from the CLI.",
+    )
+    parser.add_argument("--url", help="Override bridge URL (default: http://127.0.0.1:$PORT/jarvis)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Check whether the running AntiGem app exposes Teams CLI tools")
+
+    p_list = sub.add_parser("list", help="List members, teams, and group/team chats")
+    p_list.add_argument("--json", action="store_true", help="Print raw JSON output")
+
+    p_add_m = sub.add_parser("add-member", help="Create a Teams AI member")
+    p_add_m.add_argument("--name", required=True, help="One-word unique member name")
+    p_add_m.add_argument("--agent", required=True, help="agy, claude, opencode, codex, or dsh")
+    p_add_m.add_argument("--role", default="", help="Role title (e.g. Lead, Developer)")
+    p_add_m.add_argument("--about", default="", help="One-line summary colleagues see")
+    p_add_m.add_argument("--model", default="", help="Model for group/team chats")
+    p_add_m.add_argument("--effort", default="", help="Reasoning effort for chat model")
+    p_add_m.add_argument("--work-model", default="", help="Model for tasks/work")
+    p_add_m.add_argument("--work-effort", default="", help="Reasoning effort for task model")
+    p_add_m.add_argument("--soul", default="", help="Personality / soul prompt text")
+    p_add_m.add_argument("--soul-file", default="", help="Read soul prompt from a file")
+    p_add_m.add_argument("--access", default="edit", choices=["talk", "read", "edit", "auto", "full"])
+    p_add_m.add_argument("--folder", default="", help="Default working folder path")
+
+    p_upd_m = sub.add_parser("update-member", help="Update an existing Teams AI member")
+    p_upd_m.add_argument("--member", required=True, help="Existing member name or id")
+    p_upd_m.add_argument("--name", default=None)
+    p_upd_m.add_argument("--agent", default=None)
+    p_upd_m.add_argument("--role", default=None)
+    p_upd_m.add_argument("--about", default=None)
+    p_upd_m.add_argument("--model", default=None)
+    p_upd_m.add_argument("--effort", default=None)
+    p_upd_m.add_argument("--work-model", default=None)
+    p_upd_m.add_argument("--work-effort", default=None)
+    p_upd_m.add_argument("--soul", default=None)
+    p_upd_m.add_argument("--soul-file", default=None)
+    p_upd_m.add_argument("--access", default=None, choices=["talk", "read", "edit", "auto", "full"])
+    p_upd_m.add_argument("--folder", default=None)
+
+    p_del_m = sub.add_parser("delete-member", help="Delete a Teams AI member")
+    p_del_m.add_argument("member", help="Member name or id")
+
+    p_add_t = sub.add_parser("add-team", help="Create a team (its chat is created automatically)")
+    p_add_t.add_argument("--name", required=True, help="Team name")
+    p_add_t.add_argument("--purpose", default="", help="Team purpose")
+    p_add_t.add_argument("--lead", default="", help="Lead member name or id")
+    p_add_t.add_argument("--members", default="", help="Comma-separated member names or ids")
+
+    p_del_t = sub.add_parser("delete-team", help="Delete a team")
+    p_del_t.add_argument("team", help="Team name or id")
+
+    p_add_g = sub.add_parser("add-group", help="Create a group chat")
+    p_add_g.add_argument("--members", required=True, help="Comma-separated member names or ids")
+    p_add_g.add_argument("--title", default="", help="Group chat title")
+    p_add_g.add_argument("--host", default="", help="Host member name or id")
+
+    p_apply = sub.add_parser("apply", help="Idempotently apply a JSON blueprint (members, teams, groups)")
+    p_apply.add_argument("file", help="Path to blueprint JSON file")
+
+    args = parser.parse_args()
+    default_url, token = load_bridge_config()
+    url = args.url or default_url
+
+    try:
+        if args.cmd == "status":
+            tools = set(list_tools(url, token))
+            needed = [
+                "jarvis_teams_list",
+                "jarvis_teams_create_member",
+                "jarvis_teams_update_member",
+                "jarvis_teams_delete_member",
+                "jarvis_teams_create_team",
+                "jarvis_teams_delete_team",
+                "jarvis_teams_create_group",
+            ]
+            missing = [t for t in needed if t not in tools]
+            print(f"Bridge: {url}")
+            if missing:
+                print("Status: MISSING Teams CLI tools on running app:")
+                for m in missing:
+                    print(f"  - {m}")
+                print("Build and install the updated APK (antigem-v209), then restart the app.")
+                sys.exit(2)
+            print("Status: OK (all Teams CLI tools available)")
+            return
+
+        if args.cmd == "list":
+            raw = call_tool(url, token, "jarvis_teams_list")
+            if args.json:
+                print(raw)
+                return
+            data = json.loads(raw)
+            if not data.get("attached", False):
+                print(data.get("error", "Teams is not ready yet."))
+                sys.exit(1)
+            members = data.get("members", [])
+            teams = data.get("teams", [])
+            print(f"Members ({len(members)}):")
+            for m in members:
+                models = m.get("model") or "default"
+                if m.get("work_model"):
+                    models += f" | work: {m['work_model']}"
+                print(f"  - {m['name']} ({m.get('role') or 'no role'}) [{m['agent']}] ({models}) access={m.get('access')}")
+            print(f"Teams ({len(teams)}):")
+            for t in teams:
+                print(f"  - {t['name']} (lead: {t.get('lead_name') or 'none'}) members: {', '.join(t.get('member_names', []))}")
+            return
+
+        if args.cmd == "add-member":
+            payload = {
+                "name": args.name,
+                "agent": args.agent,
+                "role": args.role,
+                "about": args.about,
+                "model": args.model,
+                "effort": args.effort,
+                "work_model": args.work_model,
+                "work_effort": args.work_effort,
+                "soul": read_soul(args.soul, args.soul_file),
+                "access": args.access,
+                "folder": args.folder,
+            }
+            print(call_tool(url, token, "jarvis_teams_create_member", payload))
+            return
+
+        if args.cmd == "update-member":
+            payload = {"member": args.member}
+            for k in ("name", "agent", "role", "about", "model", "effort", "work_model", "work_effort", "access", "folder"):
+                v = getattr(args, k)
+                if v is not None:
+                    payload[k] = v
+            if args.soul is not None or args.soul_file is not None:
+                payload["soul"] = read_soul(args.soul or "", args.soul_file)
+            print(call_tool(url, token, "jarvis_teams_update_member", payload))
+            return
+
+        if args.cmd == "delete-member":
+            print(call_tool(url, token, "jarvis_teams_delete_member", {"member": args.member}))
+            return
+
+        if args.cmd == "add-team":
+            print(call_tool(url, token, "jarvis_teams_create_team", {
+                "name": args.name,
+                "purpose": args.purpose,
+                "lead": args.lead,
+                "members": args.members,
+            }))
+            return
+
+        if args.cmd == "delete-team":
+            print(call_tool(url, token, "jarvis_teams_delete_team", {"team": args.team}))
+            return
+
+        if args.cmd == "add-group":
+            print(call_tool(url, token, "jarvis_teams_create_group", {
+                "members": args.members,
+                "title": args.title,
+                "host": args.host,
+            }))
+            return
+
+        if args.cmd == "apply":
+            spec = json.loads(Path(args.file).read_text(encoding="utf-8"))
+            existing = json.loads(call_tool(url, token, "jarvis_teams_list"))
+            if not existing.get("attached", False):
+                raise RuntimeError(existing.get("error", "Teams is not ready yet (open the app first)."))
+            existing_members = {m["name"].lower(): m for m in existing.get("members", [])}
+            existing_teams = {t["name"].lower(): t for t in existing.get("teams", [])}
+
+            for m in spec.get("members", []):
+                name = m["name"]
+                if name.lower() in existing_members:
+                    upd = {"member": name}
+                    for k in ("agent", "role", "about", "model", "effort", "work_model", "work_effort", "soul", "access", "folder"):
+                        if k in m:
+                            upd[k] = m[k]
+                    call_tool(url, token, "jarvis_teams_update_member", upd)
+                    print(f"[updated] member {name}")
+                else:
+                    call_tool(url, token, "jarvis_teams_create_member", m)
+                    print(f"[created] member {name}")
+
+            for t in spec.get("teams", []):
+                tname = t["name"]
+                if tname.lower() in existing_teams:
+                    print(f"[exists]  team {tname}")
+                    continue
+                members_val = t.get("members", "")
+                if isinstance(members_val, list):
+                    members_val = ",".join(members_val)
+                call_tool(url, token, "jarvis_teams_create_team", {
+                    "name": tname,
+                    "purpose": t.get("purpose", ""),
+                    "lead": t.get("lead", ""),
+                    "members": members_val,
+                })
+                print(f"[created] team {tname}")
+
+            for g in spec.get("groups", []):
+                members_val = g.get("members", "")
+                if isinstance(members_val, list):
+                    members_val = ",".join(members_val)
+                call_tool(url, token, "jarvis_teams_create_group", {
+                    "title": g.get("title", ""),
+                    "members": members_val,
+                    "host": g.get("host", ""),
+                })
+                print(f"[created] group {g.get('title') or members_val}")
+            return
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
