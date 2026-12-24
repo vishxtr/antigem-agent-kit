@@ -2,6 +2,8 @@
 
 Portable build kit for AntiGem v2.0.9 (`ai.antidev`) upgrades and the `jarvis-core` 0.23.1 Rust autonomy daemon, packaged for reuse by other agents.
 
+> **Full minute-level documentation:** See [`docs/FULL_ANTIGEM_REFERENCE.md`](docs/FULL_ANTIGEM_REFERENCE.md) for architecture, ports, codebase scale, every commit & file change, all 13 Teams CLI/MCP tools, `jarvis-core 0.23.1` modules, live verified state, known gaps, and the install/verify runbook.
+
 ## Contents
 
 - `jarvis-core/` — Full Rust source (`0.23.1`, Cargo.toml, Cargo.lock, `src/`):
